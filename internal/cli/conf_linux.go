@@ -3,30 +3,32 @@
 package cli
 
 import (
-	"fmt"
+	"bytes"
 	"os"
 	"os/exec"
-
-	"github.com/zhhc99/gpuctl/internal/locale"
+	"path/filepath"
+	"strings"
 )
 
-func checkPrivileged() error {
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("%s", locale.T("err.need_root"))
+func createConfig(path string, data []byte) error {
+	if os.Geteuid() == 0 {
+		return writeTemplate(path, data)
 	}
-	return nil
+	// Elevate only the initial, no-clobber write. The editor runs as the caller.
+	cmd := exec.Command("sudo", "sh", "-C", "-c", `umask 022 && mkdir -p "$1" && cat > "$2"`, "gpuctl", filepath.Dir(path), path)
+	cmd.Stdin, cmd.Stderr = bytes.NewReader(data), os.Stderr
+	return cmd.Run()
 }
 
 func openConfigEditor(path string) error {
+	cmd := exec.Command("sudo", "-e", path)
 	if os.Geteuid() == 0 {
-		// Already root (e.g. user ran sudo gpuctl conf edit).
-		// sudoedit requires a non-root caller to locate the user's $EDITOR.
-		fmt.Fprintf(os.Stderr, locale.T("msg.edit_as_root")+"\n", path)
-		return nil
+		editor := strings.Fields(os.Getenv("EDITOR"))
+		if len(editor) == 0 {
+			editor = []string{"vi"}
+		}
+		cmd = exec.Command(editor[0], append(editor[1:], path)...)
 	}
-	c := exec.Command("sudo", "-e", path)
-	c.Stdin = os.Stdin
-	c.Stdout = os.Stdout
-	c.Stderr = os.Stderr
-	return c.Run()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
 }

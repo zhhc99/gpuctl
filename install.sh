@@ -31,13 +31,12 @@ echo "Writing service unit to $UNIT_PATH..."
 cat > "$UNIT_PATH" << UNIT
 [Unit]
 Description=gpuctl GPU controller
-After=multi-user.target
+After=local-fs.target
 
 [Service]
 Type=simple
 ExecStart=$BIN_PATH daemon
-ExecReload=$BIN_PATH load
-ExecStop=$BIN_PATH tune reset fan --all
+ExecReload=$BIN_PATH reload
 Restart=on-failure
 
 [Install]
@@ -46,7 +45,8 @@ UNIT
 
 echo "Enabling service..."
 systemctl daemon-reload
-systemctl enable --now gpuctl.service
+systemctl enable gpuctl.service
+systemctl restart gpuctl.service
 
 echo "Done. Service is active."
 }

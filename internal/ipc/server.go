@@ -9,6 +9,7 @@ import (
 
 type Handler interface {
 	HandleLoad() LoadResponse
+	HandleProfile(ProfileRequest) ProfileResponse
 	HandleList(ListRequest) ListResponse
 	HandleTuneGet(TuneGetRequest) TuneGetResponse
 	HandleTuneSet(TuneSetRequest) TuneSetResponse
@@ -50,6 +51,15 @@ func NewServer(h Handler) (*Server, error) {
 
 	route("/load", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(h.HandleLoad())
+	})
+
+	route("/profile", func(w http.ResponseWriter, r *http.Request) {
+		var req ProfileRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			badRequest(w)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(h.HandleProfile(req))
 	})
 
 	route("/version", func(w http.ResponseWriter, r *http.Request) {

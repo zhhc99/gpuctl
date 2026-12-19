@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -30,9 +31,9 @@ func post[Req any, Resp any](path string, req Req) (Resp, error) {
 	resp, err := httpClient.Post("http://gpud"+path, "application/json", bytes.NewReader(body))
 	if err != nil {
 		if !isServicePresent() {
-			return zero, fmt.Errorf("%s", locale.T("err.service_not_running"))
+			return zero, errors.New(locale.T("err.service_not_running"))
 		}
-		return zero, fmt.Errorf("%s", locale.T("err.service_not_responding"))
+		return zero, errors.New(locale.T("err.service_not_responding"))
 	}
 	defer resp.Body.Close()
 	if err := json.NewDecoder(resp.Body).Decode(&zero); err != nil {
@@ -72,4 +73,8 @@ func IsRunning() bool {
 	}
 	_, err := PostVersion()
 	return err == nil
+}
+
+func PostProfile(req ProfileRequest) (ProfileResponse, error) {
+	return post[ProfileRequest, ProfileResponse]("/profile", req)
 }

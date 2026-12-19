@@ -77,7 +77,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 		if err != nil {
 			switch err {
 			case windows.ERROR_PIPE_CONNECTED:
-				// Client already connected before our ConnectNamedPipe call — still valid.
+				// The client connected before ConnectNamedPipe was called.
 			case windows.ERROR_NO_DATA:
 				// Client connected then immediately disconnected.
 				_ = windows.DisconnectNamedPipe(h)

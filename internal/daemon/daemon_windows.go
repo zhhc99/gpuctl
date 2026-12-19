@@ -25,16 +25,9 @@ func (g *gpuSvc) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.St
 		defer backend.Shutdown()
 	}
 
-	cfg, err := config.Load()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "daemon: config error: %v\n", err)
-	} else if backendErr == nil {
-		printDeviceResults(applyConfig(cfg))
-	}
+	h := &daemonHandler{path: config.ConfigPath, backendErr: backendErr}
 
-	cfgCh := make(chan *config.Config, 1)
-
-	srv, err := ipc.NewServer(&daemonHandler{cfgCh: cfgCh, backendErr: backendErr})
+	srv, err := ipc.NewServer(h)
 	if err != nil {
 		var msg string
 		if errors.Is(err, ipc.ErrAlreadyRunning) {
@@ -46,11 +39,16 @@ func (g *gpuSvc) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.St
 		fmt.Fprintln(os.Stderr, msg)
 		return false, 1
 	}
+	if backendErr == nil {
+		h.loadOnStart()
+	}
+	defer h.stop()
 	go srv.Serve()
 	defer srv.Close()
 
 	quit := make(chan struct{})
-	go runFanLoop(quit, cfgCh, cfg)
+	defer close(quit)
+	go h.runFanLoop(quit)
 
 	s <- svc.Status{
 		State:   svc.Running,
@@ -61,12 +59,6 @@ func (g *gpuSvc) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.St
 		switch c.Cmd {
 		case svc.Stop, svc.Shutdown:
 			s <- svc.Status{State: svc.StopPending}
-			close(quit)
-			if backendErr == nil {
-				if latest, err := config.Load(); err == nil {
-					resetFans(latest)
-				}
-			}
 			return false, 0
 		}
 	}

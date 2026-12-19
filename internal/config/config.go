@@ -7,19 +7,6 @@ type FanCurvePoint struct {
 	Fan  int `yaml:"fan"`
 }
 
-type Profile struct {
-	PowerLimit     *int            `yaml:"power_limit,omitempty"`
-	ClockOffsetGPU *int            `yaml:"clock_offset_gpu,omitempty"`
-	ClockOffsetMem *int            `yaml:"clock_offset_mem,omitempty"`
-	ClockLimitGPU  *int            `yaml:"clock_limit_gpu,omitempty"`
-	FanControl     *bool           `yaml:"fan_control,omitempty"`
-	FanCurve       []FanCurvePoint `yaml:"fan_curve,omitempty"`
-}
-
-type Config struct {
-	Settings map[string]Profile `yaml:"settings"` // key: "gpu name | pci bus id"
-}
-
 func ValidateFanCurve(curve []FanCurvePoint) error {
 	if len(curve) < 2 {
 		return fmt.Errorf("fan curve must have at least 2 points")

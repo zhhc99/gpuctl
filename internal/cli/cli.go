@@ -1,8 +1,8 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
@@ -12,87 +12,85 @@ import (
 
 func Run(args []string) error {
 	if len(args) == 0 {
+		return runList(nil)
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "tune":
+		return runTune(rest)
+	case "reset":
+		return runTuneReset(rest)
+	case "profile":
+		if len(rest) == 0 {
+			return runProfile("")
+		}
+		if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" || strings.HasPrefix(rest[0], "-") {
+			return fmt.Errorf(locale.T("err.args"), cmd)
+		}
+		return runProfile(rest[0])
+	case "help", "--help", "-h":
+		if len(rest) != 0 {
+			return fmt.Errorf(locale.T("err.args"), cmd)
+		}
 		fmt.Println(locale.T("help.root"))
 		return nil
 	}
-
-	cmd, rest := args[0], args[1:]
-
+	if strings.HasPrefix(cmd, "-") {
+		return runList(args)
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf(locale.T("err.args"), cmd)
+	}
 	switch cmd {
-	case "list":
-		return runList(rest)
-	case "tune":
-		return runTune(rest)
-	case "conf":
-		return runConf(rest)
-	case "load":
-		return runLoad()
-	case "daemon":
-		return daemon.Run()
+	case "edit":
+		return runEdit()
+	case "reload":
+		return runReload()
 	case "health":
 		return doHealth()
 	case "version":
 		return runVersion()
-	case "help", "--help", "-h":
-		if len(rest) > 0 {
-			fmt.Println(helpFor(rest[0]))
-		} else {
-			fmt.Println(locale.T("help.root"))
-		}
-		return nil
+	case "daemon":
+		return daemon.Run()
 	default:
-		fmt.Fprintf(os.Stderr, locale.T("err.unknown_cmd"), cmd)
-		return fmt.Errorf("exit 1")
+		return fmt.Errorf(locale.T("err.unknown_cmd"), cmd)
 	}
 }
 
-func helpFor(cmd string) string {
-	key := "help." + cmd
-	s := locale.T(key)
-	if s == key {
-		return fmt.Sprintf(locale.T("err.unknown_cmd"), cmd)
-	}
-	return s
+type options struct {
+	indices []int
+	all     bool
 }
 
-func parseDeviceFlags(args []string) (rest []string, indices []int, all bool, err error) {
+func parseOptions(args []string) (options, []string, error) {
+	var opts options
+	var rest []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-a", "--all":
-			all = true
-		case "-d", "--device":
-			i++
-			if i >= len(args) {
-				return nil, nil, false, fmt.Errorf(locale.T("err.bad_flag_val"), "-d", "missing value")
+		arg := args[i]
+		flag, value, hasValue := strings.Cut(arg, "=")
+		switch {
+		case arg == "-a" || arg == "--all":
+			opts.all = true
+		case flag == "-d" || flag == "--device":
+			if !hasValue && i+1 < len(args) {
+				i++
+				value = args[i]
 			}
-			indices, err = parseIntList(args[i])
-			if err != nil {
-				return nil, nil, false, fmt.Errorf(locale.T("err.bad_flag_val"), "-d", err)
-			}
-		default:
-			if strings.HasPrefix(args[i], "-d=") || strings.HasPrefix(args[i], "--device=") {
-				val := strings.SplitN(args[i], "=", 2)[1]
-				indices, err = parseIntList(val)
-				if err != nil {
-					return nil, nil, false, fmt.Errorf(locale.T("err.bad_flag_val"), "-d", err)
+			for _, part := range strings.Split(value, ",") {
+				n, err := strconv.Atoi(strings.TrimSpace(part))
+				if err != nil || n < 0 {
+					return opts, nil, fmt.Errorf(locale.T("err.device_ids"), value)
 				}
-			} else {
-				rest = append(rest, args[i])
+				opts.indices = append(opts.indices, n)
 			}
+		case strings.HasPrefix(arg, "-"):
+			return opts, nil, fmt.Errorf(locale.T("err.unknown_flag"), arg)
+		default:
+			rest = append(rest, arg)
 		}
 	}
-	return rest, indices, all, nil
-}
-
-func parseIntList(s string) ([]int, error) {
-	var out []int
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, n)
+	if opts.all && len(opts.indices) > 0 {
+		return opts, nil, errors.New(locale.T("err.devices_conflict"))
 	}
-	return out, nil
+	return opts, rest, nil
 }

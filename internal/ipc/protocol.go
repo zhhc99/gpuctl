@@ -3,9 +3,8 @@ package ipc
 import "github.com/zhhc99/gpuctl/internal/gpu"
 
 type FieldResult struct {
-	Field   string `json:"field"`
-	Skipped bool   `json:"skipped,omitempty"`
-	Err     string `json:"error,omitempty"`
+	Field string `json:"field"`
+	Err   string `json:"error,omitempty"`
 }
 
 type DeviceResult struct {
@@ -37,8 +36,6 @@ type TuneGetRequest struct {
 
 type SpecRow struct {
 	Key     string `json:"key"`
-	Name    string `json:"name"`
-	Unit    string `json:"unit"`
 	Current string `json:"current"`
 	Default string `json:"default"`
 	Min     string `json:"min"`
@@ -83,4 +80,15 @@ type VersionResponse struct {
 	BackendVersion string `json:"backend_version"`
 	DriverVersion  string `json:"driver_version"`
 	Err            string `json:"error,omitempty"`
+}
+
+// An empty name lists profiles without applying any settings.
+type ProfileRequest struct {
+	Name string `json:"name"`
+}
+
+type ProfileResponse struct {
+	LoadResponse
+	Profiles []string `json:"profiles,omitempty"`
+	Active   string   `json:"active,omitempty"`
 }

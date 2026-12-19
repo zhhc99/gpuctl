@@ -1,11 +1,11 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
-	"strings"
-	"time"
+	"sync"
 
 	"github.com/zhhc99/gpuctl/internal/config"
 	"github.com/zhhc99/gpuctl/internal/gpu"
@@ -47,12 +47,9 @@ func printDeviceResults(results []ipc.DeviceResult) {
 	for _, dr := range results {
 		fmt.Printf(locale.T("msg.loading_config")+"\n", dr.Index, dr.Name)
 		for _, f := range dr.Fields {
-			switch {
-			case f.Skipped:
-				fmt.Printf(locale.T("msg.field_skip")+"\n", f.Field)
-			case f.Err != "":
+			if f.Err != "" {
 				fmt.Printf(locale.T("msg.field_err")+"\n", f.Field, f.Err)
-			default:
+			} else {
 				fmt.Printf(locale.T("msg.field_ok")+"\n", f.Field)
 			}
 		}
@@ -67,9 +64,8 @@ const (
 	keyFan            = "fan"
 )
 
-var orderedKeys = []string{
-	keyPowerLimit, keyClockOffsetGPU, keyClockOffsetMem, keyClockLimitGPU, keyFan,
-}
+var tuningKeys = []string{keyPowerLimit, keyClockOffsetGPU, keyClockOffsetMem, keyClockLimitGPU}
+var orderedKeys = append(tuningKeys, keyFan)
 
 var paramNames = map[string][2]string{
 	keyPowerLimit:     {"PowerLimit", "W"},
@@ -80,24 +76,12 @@ var paramNames = map[string][2]string{
 }
 
 type daemonHandler struct {
-	cfgCh      chan<- *config.Config
 	backendErr error
-}
-
-func (h *daemonHandler) HandleLoad() ipc.LoadResponse {
-	if h.backendErr != nil {
-		return ipc.LoadResponse{Err: fmt.Sprintf("backend unavailable: %s", h.backendErr)}
-	}
-	cfg, err := config.Load()
-	if err != nil {
-		return ipc.LoadResponse{Err: err.Error()}
-	}
-	results := applyConfig(cfg)
-	select {
-	case h.cfgCh <- cfg:
-	default:
-	}
-	return ipc.LoadResponse{Devices: results}
+	path       string
+	// Serialize profile changes, manual overrides and fan ticks.
+	mu      sync.Mutex
+	fans    map[int][]config.FanCurvePoint // present with nil curve = manual speed
+	stopped bool
 }
 
 func (h *daemonHandler) HandleVersion() ipc.VersionResponse {
@@ -122,7 +106,7 @@ func (h *daemonHandler) HandleList(req ipc.ListRequest) ipc.ListResponse {
 	snaps := make([]gpu.Snapshot, 0, len(targets))
 	for _, i := range targets {
 		var s gpu.Snapshot
-		s.Capture(devices[i])
+		s.Capture(i, devices[i])
 		snaps = append(snaps, s)
 	}
 	return ipc.ListResponse{Devices: snaps}
@@ -152,6 +136,11 @@ func (h *daemonHandler) HandleTuneSet(req ipc.TuneSetRequest) ipc.TuneSetRespons
 	if h.backendErr != nil {
 		return ipc.TuneSetResponse{Err: fmt.Sprintf("backend unavailable: %s", h.backendErr)}
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return ipc.TuneSetResponse{Err: locale.T("err.service_not_running")}
+	}
 	targets, err := resolveSetIndices(req.Indices, req.All)
 	if err != nil {
 		return ipc.TuneSetResponse{Err: err.Error()}
@@ -167,7 +156,7 @@ func (h *daemonHandler) HandleTuneSet(req ipc.TuneSetRequest) ipc.TuneSetRespons
 			}
 			p := paramNames[k]
 			fr := ipc.FieldResult{Field: fmt.Sprintf("%s (%d%s)", p[0], v, p[1])}
-			if err := applySet(dev, k, v); err != nil {
+			if err := h.set(i, k, v); err != nil {
 				fr.Err = err.Error()
 			}
 			dr.Fields = append(dr.Fields, fr)
@@ -185,7 +174,12 @@ func (h *daemonHandler) HandleTuneReset(req ipc.TuneResetRequest) ipc.TuneResetR
 	if len(keys) == 0 {
 		keys = orderedKeys
 	}
-	targets, err := resolveIndices(req.Indices, req.All)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return ipc.TuneResetResponse{Err: locale.T("err.service_not_running")}
+	}
+	targets, err := resolveSetIndices(req.Indices, req.All)
 	if err != nil {
 		return ipc.TuneResetResponse{Err: err.Error()}
 	}
@@ -195,7 +189,7 @@ func (h *daemonHandler) HandleTuneReset(req ipc.TuneResetRequest) ipc.TuneResetR
 		dr := ipc.DeviceResult{Index: i, Name: dev.Name()}
 		for _, k := range keys {
 			fr := ipc.FieldResult{Field: fmt.Sprintf("reset %s", paramNames[k][0])}
-			if err := applyReset(dev, k); err != nil {
+			if err := h.reset(i, k); err != nil {
 				fr.Err = err.Error()
 			}
 			dr.Fields = append(dr.Fields, fr)
@@ -206,6 +200,9 @@ func (h *daemonHandler) HandleTuneReset(req ipc.TuneResetRequest) ipc.TuneResetR
 }
 
 func resolveIndices(indices []int, all bool) ([]int, error) {
+	if all && len(indices) > 0 {
+		return nil, errors.New(locale.T("err.devices_conflict"))
+	}
 	if all || len(indices) == 0 {
 		out := make([]int, len(devices))
 		for i := range devices {
@@ -222,28 +219,13 @@ func resolveIndices(indices []int, all bool) ([]int, error) {
 }
 
 func resolveSetIndices(indices []int, all bool) ([]int, error) {
-	if all {
-		out := make([]int, len(devices))
-		for i := range devices {
-			out[i] = i
-		}
-		return out, nil
-	}
-	if len(indices) > 0 {
-		for _, i := range indices {
-			if i < 0 || i >= len(devices) {
-				return nil, fmt.Errorf(locale.T("err.device_range"), i, len(devices)-1)
-			}
-		}
-		return indices, nil
-	}
 	if len(devices) == 0 {
-		return nil, fmt.Errorf("%s", locale.T("err.no_gpus"))
+		return nil, errors.New(locale.T("err.no_gpus"))
 	}
-	if len(devices) > 1 {
-		return nil, fmt.Errorf("%s", locale.T("err.multi_gpu"))
+	if len(devices) > 1 && !all && len(indices) == 0 {
+		return nil, errors.New(locale.T("err.multi_gpu"))
 	}
-	return []int{0}, nil
+	return resolveIndices(indices, all)
 }
 
 const na = "N/A"
@@ -271,45 +253,42 @@ func addUnit(s, unit string) string {
 
 func buildSpecRow(dev gpu.Device, key string) ipc.SpecRow {
 	row := ipc.SpecRow{Key: key}
+	unit := paramNames[key][1]
 	switch key {
 	case keyPowerLimit:
-		row.Name, row.Unit = "PowerLimit", "W"
 		row.Current = fv(dev.PowerLimit())
 		row.Default = fv(dev.PowerLimitDefault())
 		mn, mx, err := dev.PowerLimitRange()
 		row.Min, row.Max = fv(mn, err), fv(mx, err)
 	case keyClockOffsetGPU:
-		row.Name, row.Unit = "ClockOffsetGPU", "MHz"
 		row.Current = fs(dev.ClockOffsetGPU())
 		row.Default = "+0"
 		mn, mx, err := dev.ClockOffsetGPURange()
 		row.Min, row.Max = fs(mn, err), fs(mx, err)
 	case keyClockOffsetMem:
-		row.Name, row.Unit = "ClockOffsetMem", "MHz"
 		row.Current = fs(dev.ClockOffsetMem())
 		row.Default = "+0"
 		mn, mx, err := dev.ClockOffsetMemRange()
 		row.Min, row.Max = fs(mn, err), fs(mx, err)
 	case keyClockLimitGPU:
-		row.Name, row.Unit = "ClockLimitGPU", "MHz"
 		row.Current = fv(dev.ClockLimitGPU())
 		mn, mx, err := dev.ClockLimitGPURange()
 		row.Min, row.Max = fv(mn, err), fv(mx, err)
-		row.Default = row.Max
+		row.Default = "auto" // ResetGpuLockedClocks removes the lock.
 	case keyFan:
-		row.Name, row.Unit = "Fan", "%"
 		pct, _, err := dev.FanSpeed()
 		row.Current = fv(pct, err)
 		row.Default, row.Min, row.Max = "auto", "0", "100"
 	}
-	row.Current = addUnit(row.Current, row.Unit)
-	row.Default = addUnit(row.Default, row.Unit)
-	row.Min = addUnit(row.Min, row.Unit)
-	row.Max = addUnit(row.Max, row.Unit)
+	row.Current = addUnit(row.Current, unit)
+	row.Default = addUnit(row.Default, unit)
+	row.Min = addUnit(row.Min, unit)
+	row.Max = addUnit(row.Max, unit)
 	return row
 }
 
-func applySet(dev gpu.Device, key string, val int) error {
+func (h *daemonHandler) set(i int, key string, val int) error {
+	dev := devices[i]
 	switch key {
 	case keyPowerLimit:
 		return dev.SetPowerLimit(val)
@@ -320,13 +299,21 @@ func applySet(dev gpu.Device, key string, val int) error {
 	case keyClockLimitGPU:
 		return dev.SetClockLimitGPU(val)
 	case keyFan:
-		return dev.SetFanSpeed(val)
+		if val < 0 || val > 100 {
+			return fmt.Errorf(locale.T("err.fan_range"), val)
+		}
+		if err := dev.SetFanSpeed(val); err != nil {
+			return err
+		}
+		h.trackFan(i, nil)
+		return nil
 	default:
 		return fmt.Errorf(locale.T("err.unknown_param"), key)
 	}
 }
 
-func applyReset(dev gpu.Device, key string) error {
+func (h *daemonHandler) reset(i int, key string) error {
+	dev := devices[i]
 	switch key {
 	case keyPowerLimit:
 		return dev.ResetPowerLimit()
@@ -337,127 +324,12 @@ func applyReset(dev gpu.Device, key string) error {
 	case keyClockLimitGPU:
 		return dev.ResetClockLimitGPU()
 	case keyFan:
-		return dev.ResetFanSpeed()
+		if err := dev.ResetFanSpeed(); err != nil {
+			return err
+		}
+		delete(h.fans, i)
+		return nil
 	default:
 		return fmt.Errorf(locale.T("err.unknown_param"), key)
-	}
-}
-
-func runFanLoop(quit <-chan struct{}, cfgCh <-chan *config.Config, cfg *config.Config) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-quit:
-			return
-		case c := <-cfgCh:
-			cfg = c
-		case <-ticker.C:
-			adjustFans(cfg)
-		}
-	}
-}
-
-func applyConfig(cfg *config.Config) []ipc.DeviceResult {
-	if cfg == nil {
-		return nil
-	}
-	var results []ipc.DeviceResult
-	for i, dev := range devices {
-		profile, ok := cfg.Settings[fmt.Sprintf("%s | %s", dev.Name(), dev.PCIBusID())]
-		if !ok {
-			continue
-		}
-		results = append(results, ipc.DeviceResult{
-			Index:  i,
-			Name:   dev.Name(),
-			Fields: applyProfileToDevice(dev, profile),
-		})
-	}
-	return results
-}
-
-func applyProfileToDevice(dev gpu.Device, profile config.Profile) []ipc.FieldResult {
-	var results []ipc.FieldResult
-
-	for _, f := range []struct {
-		key string
-		val *int
-	}{
-		{keyPowerLimit, profile.PowerLimit},
-		{keyClockOffsetGPU, profile.ClockOffsetGPU},
-		{keyClockOffsetMem, profile.ClockOffsetMem},
-		{keyClockLimitGPU, profile.ClockLimitGPU},
-	} {
-		p := paramNames[f.key]
-		if f.val == nil {
-			results = append(results, ipc.FieldResult{Field: p[0], Skipped: true})
-			continue
-		}
-		fr := ipc.FieldResult{Field: fmt.Sprintf("%s (%d%s)", p[0], *f.val, p[1])}
-		if err := applySet(dev, f.key, *f.val); err != nil {
-			fr.Err = err.Error()
-		}
-		results = append(results, fr)
-	}
-
-	switch {
-	case profile.FanControl != nil && *profile.FanControl && len(profile.FanCurve) > 0:
-		if err := config.ValidateFanCurve(profile.FanCurve); err != nil {
-			results = append(results, ipc.FieldResult{
-				Field: "FanCurve",
-				Err:   fmt.Sprintf("invalid: %s — daemon will not manage fans", err),
-			})
-		} else {
-				pts := make([]string, len(profile.FanCurve))
-			for i, p := range profile.FanCurve {
-				pts[i] = fmt.Sprintf("%d°C→%d%%", p.Temp, p.Fan)
-			}
-			results = append(results, ipc.FieldResult{
-				Field: fmt.Sprintf("FanCurve: %s", strings.Join(pts, ", ")),
-			})
-		}
-	case profile.FanControl != nil && !*profile.FanControl:
-		fr := ipc.FieldResult{Field: "FanCurve reset"}
-		if err := dev.ResetFanSpeed(); err != nil {
-			fr.Err = err.Error()
-		}
-		results = append(results, fr)
-	default:
-		results = append(results, ipc.FieldResult{Field: "FanCurve", Skipped: true})
-	}
-
-	return results
-}
-
-func adjustFans(cfg *config.Config) {
-	if cfg == nil {
-		return
-	}
-	for _, dev := range devices {
-		profile, ok := cfg.Settings[fmt.Sprintf("%s | %s", dev.Name(), dev.PCIBusID())]
-		if !ok || profile.FanControl == nil || !*profile.FanControl || len(profile.FanCurve) == 0 {
-			continue
-		}
-		if config.ValidateFanCurve(profile.FanCurve) != nil {
-			continue
-		}
-		temp, err := dev.Temperature()
-		if err != nil {
-			continue
-		}
-		_ = dev.SetFanSpeed(config.InterpolateFan(profile.FanCurve, temp))
-	}
-}
-
-func resetFans(cfg *config.Config) {
-	if cfg == nil {
-		return
-	}
-	for _, dev := range devices {
-		profile, ok := cfg.Settings[fmt.Sprintf("%s | %s", dev.Name(), dev.PCIBusID())]
-		if ok && profile.FanControl != nil && *profile.FanControl {
-			_ = dev.ResetFanSpeed()
-		}
 	}
 }

@@ -1,32 +1,57 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/zhhc99/gpuctl/internal/ipc"
 	"github.com/zhhc99/gpuctl/internal/locale"
 )
 
-func runLoad() error {
+func runReload() error {
 	resp, err := ipc.PostLoad()
 	if err != nil {
 		return err
 	}
-	if resp.Err != "" {
-		return fmt.Errorf(locale.T("err.daemon"), resp.Err)
+	return printResults(resp.Devices, resp.Err)
+}
+
+func runProfile(name string) error {
+	resp, err := ipc.PostProfile(ipc.ProfileRequest{Name: name})
+	if err != nil {
+		return err
 	}
-	for _, dr := range resp.Devices {
-		fmt.Printf(locale.T("msg.loading_config")+"\n", dr.Index, dr.Name)
+	if name != "" && resp.Active != "" {
+		fmt.Println(locale.T("msg.selected", resp.Active))
+	}
+	for _, profile := range resp.Profiles {
+		mark := " "
+		if profile == resp.Active {
+			mark = "*"
+		}
+		fmt.Println(mark, profile)
+	}
+	return printResults(resp.Devices, resp.Err)
+}
+
+func printResults(devices []ipc.DeviceResult, daemonErr string) error {
+	failed := false
+	for _, dr := range devices {
+		fmt.Println(locale.T("msg.device_header", dr.Index, dr.Name))
 		for _, f := range dr.Fields {
-			switch {
-			case f.Skipped:
-				fmt.Printf(locale.T("msg.field_skip")+"\n", f.Field)
-			case f.Err != "":
-				fmt.Printf(locale.T("msg.field_err")+"\n", f.Field, f.Err)
-			default:
-				fmt.Printf(locale.T("msg.field_ok")+"\n", f.Field)
+			if f.Err != "" {
+				failed = true
+				fmt.Println(locale.T("msg.field_err", f.Field, f.Err))
+			} else {
+				fmt.Println(locale.T("msg.field_ok", f.Field))
 			}
 		}
+	}
+	if daemonErr != "" {
+		return fmt.Errorf(locale.T("err.daemon"), daemonErr)
+	}
+	if failed {
+		return errors.New(locale.T("err.partial"))
 	}
 	return nil
 }

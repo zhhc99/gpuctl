@@ -20,6 +20,10 @@ try {
 
     Write-Host "Installing binary to $binDir..."
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($existing) {
+        Stop-Service -Name $svcName -Force
+    }
     Copy-Item "$tmp\gpuctl.exe" $binPath -Force
 
     # Add to system PATH if not already present
@@ -30,18 +34,15 @@ try {
     }
 
     # Register or update Windows Service
-    $existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($existing) {
-        Write-Host "Service already registered — updating..."
-        Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
+        Write-Host "Updating existing service..."
         sc.exe config $svcName binPath= "`"$binPath`" daemon" | Out-Null
     } else {
         Write-Host "Registering service..."
         New-Service -Name $svcName `
             -BinaryPathName "`"$binPath`" daemon" `
             -DisplayName "gpuctl GPU controller" `
-            -Description "gpuctl — apply profiles and control fans" `
+            -Description "gpuctl - apply profiles and control fans" `
             -StartupType Automatic | Out-Null
     }
 

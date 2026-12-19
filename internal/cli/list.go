@@ -13,11 +13,14 @@ import (
 const na = "N/A"
 
 func runList(args []string) error {
-	_, indices, all, err := parseDeviceFlags(args)
+	opts, rest, err := parseOptions(args)
 	if err != nil {
 		return err
 	}
-	resp, err := ipc.PostList(ipc.ListRequest{Indices: indices, All: all})
+	if len(rest) != 0 {
+		return fmt.Errorf(locale.T("err.args"), "gpuctl")
+	}
+	resp, err := ipc.PostList(ipc.ListRequest{Indices: opts.indices, All: opts.all})
 	if err != nil {
 		return err
 	}
@@ -34,8 +37,7 @@ func runList(args []string) error {
 			snapUtil(s), snapClock(s), snapMemory(s),
 		)
 	}
-	w.Flush()
-	return nil
+	return w.Flush()
 }
 
 func snapTemp(s gpu.Snapshot) string {
@@ -71,6 +73,9 @@ func snapUtil(s gpu.Snapshot) string {
 
 func snapClock(s gpu.Snapshot) string {
 	if s.ClockGpu != gpu.Unavailable {
+		if s.ClockMem == gpu.Unavailable {
+			return fmt.Sprintf("G:%d M:N/A", s.ClockGpu)
+		}
 		return fmt.Sprintf("G:%d M:%d", s.ClockGpu, s.ClockMem)
 	}
 	return na
